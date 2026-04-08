@@ -1,0 +1,133 @@
+/**
+ * JotForm helper — fetches waiver submissions and finds missing employee signatures.
+ *
+ * Form ID: 260677106741054 (NEW - Studs Waiver (all))
+ *
+ * Key field IDs (discovered from form HTML):
+ *   4   → Studio
+ *   26  → (hidden) Adult or Minor
+ *   51  → Minor's Name
+ *   267 → Employee Signature  ← the field we check
+ *   305 → Client Name (adult)
+ */
+
+const JOTFORM_API_BASE = "https://api.jotform.com";
+const FORM_ID = "260677106741054";
+
+const FIELDS = {
+  studio: "4",
+  adultOrMinor: "26",
+  employeeSignature: "267",
+  clientName: "305",
+  minorName: "51",
+} as const;
+
+export interface MissingSignatureEntry {
+  submissionId: string;
+  submittedAt: string;
+  studio: string;
+  clientName: string;
+  isMinor: boolean;
+}
+
+/**
+ * Fetches all waiver submissions where the Employee Signature field is empty.
+ * Optionally filters to a single studio (pass the exact studio label, e.g. "027 TX: South Congress").
+ * Results are cached for 5 minutes via Next.js fetch caching.
+ */
+export async function fetchMissingSignatures(
+  studioFilter?: string
+): Promise<MissingSignatureEntry[]> {
+  const apiKey = process.env.JOTFORM_WAIVERS_API_KEY;
+  if (!apiKey) {
+    console.error("JOTFORM_WAIVERS_API_KEY environment variable is not set");
+    return [];
+  }
+
+  const params = new URLSearchParams({
+    apiKey,
+    limit: "1000",
+    orderby: "created_at,DESC",
+  });
+
+  const url = `${JOTFORM_API_BASE}/form/${FORM_ID}/submissions?${params}`;
+
+  let data: any;
+  try {
+    const response = await fetch(url, {
+      next: { revalidate: 300 }, // cache for 5 minutes
+    });
+    if (!response.ok) {
+      console.error(`JotForm API returned ${response.status}`);
+      return [];
+    }
+    data = await response.json();
+  } catch (err) {
+    console.error("Failed to fetch JotForm submissions:", err);
+    return [];
+  }
+
+  const submissions: any[] = data.content ?? [];
+
+  return submissions
+    .filter((sub) => {
+      // Filter by studio if requested
+      if (studioFilter) {
+        const studioAnswer = sub.answers?.[FIELDS.studio]?.answer ?? "";
+        if (studioAnswer !== studioFilter) return false;
+      }
+
+      // Keep only submissions where Employee Signature is empty
+      const sig = sub.answers?.[FIELDS.employeeSignature]?.answer;
+      return !sig || sig === "" || sig === null;
+    })
+    .map((sub) => {
+      const answers = sub.answers ?? {};
+      const isMinor = answers[FIELDS.adultOrMinor]?.answer === "Minor";
+
+      let clientName: string;
+      if (isMinor) {
+        // Minor's name is a plain text field
+        const minorName = answers[FIELDS.minorName]?.answer;
+        clientName =
+          typeof minorName === "string" && minorName.trim()
+            ? minorName.trim()
+            : "Unknown Minor";
+      } else {
+        // Adult client name is a name-split field (first + last object)
+        const nameField = answers[FIELDS.clientName]?.answer;
+        if (nameField && typeof nameField === "object") {
+          const full = `${nameField.first ?? ""} ${nameField.last ?? ""}`.trim();
+          clientName = full || "Unknown Client";
+        } else if (typeof nameField === "string" && nameField.trim()) {
+          clientName = nameField.trim();
+        } else {
+          clientName = "Unknown Client";
+        }
+      }
+
+      return {
+        submissionId: sub.id as string,
+        submittedAt: sub.created_at as string,
+        studio: (answers[FIELDS.studio]?.answer as string) ?? "Unknown Studio",
+        clientName,
+        isMinor,
+      };
+    });
+}
+
+/**
+ * Groups an array of missing-signature entries by studio name.
+ */
+export function groupByStudio(
+  entries: MissingSignatureEntry[]
+): Record<string, MissingSignatureEntry[]> {
+  return entries.reduce(
+    (acc, entry) => {
+      if (!acc[entry.studio]) acc[entry.studio] = [];
+      acc[entry.studio].push(entry);
+      return acc;
+    },
+    {} as Record<string, MissingSignatureEntry[]>
+  );
+}
